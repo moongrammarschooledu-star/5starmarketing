@@ -7,37 +7,62 @@ import type { SheetData, SheetPoint } from "./detailSheets";
 // record: company header, record line, short bullet points under plain
 // headings, a space for signatures, and page numbers. Only a thin red line of
 // colour, so it prints well on any printer.
+//
+// The sheet should fit on ONE page: short points sit two to a row, and
+// sheetResponse.tsx renders again with a smaller `scale` if it still runs over.
 
 const RED = "#C81E2C";
 const INK = "#1A1A1A";
 const MUTED = "#555555";
 const LINE = "#BBBBBB";
 
-const styles = StyleSheet.create({
-  page: { fontFamily: "Helvetica", fontSize: 10.5, color: INK, paddingTop: 92, paddingBottom: 56, paddingHorizontal: 40, lineHeight: 1.35 },
-  header: { position: "absolute", top: 24, left: 40, right: 40, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: 2, borderBottomColor: RED, paddingBottom: 8 },
-  logo: { width: 78, height: 78 / LOGO_ASPECT },
-  company: { textAlign: "right" },
-  companyName: { fontFamily: "Helvetica-Bold", fontSize: 12 },
-  companyLine: { fontSize: 8.5, color: MUTED },
-  footer: { position: "absolute", bottom: 22, left: 40, right: 40, flexDirection: "row", justifyContent: "space-between", borderTopWidth: 1, borderTopColor: LINE, paddingTop: 6 },
-  footerText: { fontSize: 8, color: MUTED },
-  kind: { fontFamily: "Helvetica-Bold", fontSize: 9, color: RED, letterSpacing: 1 },
-  title: { fontFamily: "Helvetica-Bold", fontSize: 17, marginTop: 4 },
-  recordRow: { flexDirection: "row", flexWrap: "wrap", marginTop: 8, borderWidth: 1, borderColor: LINE, padding: 6 },
-  recordCell: { marginRight: 22, fontSize: 9 },
-  h2: { fontFamily: "Helvetica-Bold", fontSize: 11, marginTop: 14, marginBottom: 5, paddingBottom: 2, borderBottomWidth: 1, borderBottomColor: INK, textTransform: "uppercase", letterSpacing: 0.6 },
-  point: { flexDirection: "row", marginBottom: 3 },
-  bullet: { width: 12, fontFamily: "Helvetica-Bold" },
-  pointText: { flex: 1 },
-  bold: { fontFamily: "Helvetica-Bold" },
-  sign: { flexDirection: "row", justifyContent: "space-between", marginTop: 34 },
-  signBox: { width: "30%", borderTopWidth: 1, borderTopColor: INK, paddingTop: 3, fontSize: 8.5, color: MUTED },
-});
+/** A point this short fits in half the page width. */
+const HALF_WIDTH_CHARS = 44;
 
-function Point({ p }: { p: SheetPoint }) {
+function makeStyles(s: number) {
+  return StyleSheet.create({
+    page: { fontFamily: "Helvetica", fontSize: 10.5 * s, color: INK, paddingTop: 80, paddingBottom: 44, paddingHorizontal: 36, lineHeight: 1.3 },
+    header: { position: "absolute", top: 20, left: 36, right: 36, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: 2, borderBottomColor: RED, paddingBottom: 6 },
+    logo: { width: 72, height: 72 / LOGO_ASPECT },
+    company: { textAlign: "right" },
+    companyName: { fontFamily: "Helvetica-Bold", fontSize: 12, lineHeight: 1.3 },
+    companyLine: { fontSize: 8.5, lineHeight: 1.3, color: MUTED },
+    footer: { position: "absolute", bottom: 18, left: 36, right: 36, flexDirection: "row", justifyContent: "space-between", borderTopWidth: 1, borderTopColor: LINE, paddingTop: 5 },
+    footerText: { fontSize: 8, lineHeight: 1.3, color: MUTED },
+    kind: { fontFamily: "Helvetica-Bold", fontSize: 9 * s, color: RED, letterSpacing: 1 },
+    title: { fontFamily: "Helvetica-Bold", fontSize: 15 * s, marginTop: 3 * s },
+    recordRow: { flexDirection: "row", flexWrap: "wrap", marginTop: 5 * s, borderWidth: 1, borderColor: LINE, padding: 5 * s },
+    recordCell: { marginRight: 22, fontSize: 9 * s },
+    h2: { fontFamily: "Helvetica-Bold", fontSize: 10.5 * s, marginTop: 8 * s, marginBottom: 3 * s, paddingBottom: 2 * s, borderBottomWidth: 1, borderBottomColor: INK, textTransform: "uppercase", letterSpacing: 0.6 },
+    row: { flexDirection: "row" },
+    point: { flexDirection: "row", marginBottom: 1.5 * s, width: "100%" },
+    half: { width: "50%", paddingRight: 8 },
+    bullet: { width: 11 * s, fontFamily: "Helvetica-Bold" },
+    pointText: { flex: 1 },
+    bold: { fontFamily: "Helvetica-Bold" },
+    sign: { flexDirection: "row", justifyContent: "space-between", marginTop: 26 * s },
+    signBox: { width: "30%", borderTopWidth: 1, borderTopColor: INK, paddingTop: 3, fontSize: 8.5 * s, color: MUTED },
+  });
+}
+
+type Styles = ReturnType<typeof makeStyles>;
+
+const isShort = (p: SheetPoint) => (typeof p === "string" ? p.length : p.label.length + p.value.length + 2) <= HALF_WIDTH_CHARS;
+
+/** Groups neighbouring short points into pairs; a long point keeps a full row to itself. */
+function toRows(points: SheetPoint[]): SheetPoint[][] {
+  const rows: SheetPoint[][] = [];
+  for (const p of points) {
+    const last = rows[rows.length - 1];
+    if (isShort(p) && last && last.length === 1 && isShort(last[0])) last.push(p);
+    else rows.push([p]);
+  }
+  return rows;
+}
+
+function Point({ p, styles }: { p: SheetPoint; styles: Styles }) {
   return (
-    <View style={styles.point} wrap={false}>
+    <View style={isShort(p) ? [styles.point, styles.half] : styles.point}>
       <Text style={styles.bullet}>{"•"}</Text>
       {typeof p === "string" ? (
         <Text style={styles.pointText}>{p}</Text>
@@ -55,11 +80,14 @@ export function DetailSheetDocument({
   sheet,
   printedOn,
   printedBy,
+  scale = 1,
 }: {
   sheet: SheetData;
   printedOn: string;
   printedBy: string;
+  scale?: number;
 }) {
+  const styles = makeStyles(scale);
   return (
     <Document title={`${sheet.title} - office record`} author="5STAR.M Estate & Builders">
       <Page size="A4" style={styles.page}>
@@ -96,8 +124,12 @@ export function DetailSheetDocument({
             <Text style={styles.h2} minPresenceAhead={40}>
               {s.heading}
             </Text>
-            {s.points.map((p, i) => (
-              <Point key={i} p={p} />
+            {toRows(s.points).map((row, i) => (
+              <View key={i} style={styles.row} wrap={false}>
+                {row.map((p, j) => (
+                  <Point key={j} p={p} styles={styles} />
+                ))}
+              </View>
             ))}
           </View>
         ))}

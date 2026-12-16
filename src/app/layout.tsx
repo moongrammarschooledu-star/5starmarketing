@@ -53,6 +53,7 @@ export const metadata: Metadata = {
   robots: { index: true, follow: true },
   appleWebApp: { capable: true, statusBarStyle: "default", title: site.name },
   icons: {
+    icon: { url: "/icon.png", type: "image/png", sizes: "256x256" },
     apple: "/icons/apple-touch-icon.png",
   },
   verification: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION

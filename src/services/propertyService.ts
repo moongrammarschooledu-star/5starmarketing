@@ -11,6 +11,9 @@ import {
   type StoredDocument,
 } from "./storage";
 import { propertyPriceHistoryService } from "./propertyPriceHistoryService";
+import { similarByAreaAndBudget } from "@/lib/demandMatching";
+import { cityLabel, propertyCity } from "@/lib/areaMatching";
+import { needsRefine, refineProperties } from "@/lib/searchRefine";
 
 const BUCKET = "property-images";
 const VIDEO_BUCKET = "property-videos";
@@ -211,13 +214,7 @@ function buildFilteredQuery(query: any, filters: PropertySearchFilters) {
   }
   if (filters.purpose) query = query.eq("purpose", PURPOSE_TO_DB[filters.purpose]);
   if (filters.type) query = query.eq("property_type", TYPE_TO_DB[filters.type]);
-  if (filters.city) query = query.ilike("city", filters.city);
-  if (filters.area) query = query.ilike("location", `%${filters.area}%`);
   if (filters.projectId) query = query.eq("project_id", filters.projectId);
-  if (filters.minPrice !== undefined) query = query.gte("price_value", filters.minPrice);
-  if (filters.maxPrice !== undefined) query = query.lte("price_value", filters.maxPrice);
-  if (filters.minSize !== undefined) query = query.gte("size_sqft", filters.minSize);
-  if (filters.maxSize !== undefined) query = query.lte("size_sqft", filters.maxSize);
   if (filters.bedrooms !== undefined) query = query.gte("bedrooms", filters.bedrooms);
   if (filters.bathrooms !== undefined) query = query.gte("bathrooms", filters.bathrooms);
   if (filters.status) query = query.eq("status", STATUS_TO_DB[filters.status]);
@@ -240,21 +237,27 @@ function buildFilteredQuery(query: any, filters: PropertySearchFilters) {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function applySort(query: any, sort: PropertySearchFilters["sort"]) {
+  // Price and size sorts are done by refineProperties.
   switch (sort) {
     case "oldest":
       return query.order("created_at", { ascending: true });
-    case "price_asc":
-      return query.order("price_value", { ascending: true, nullsFirst: false });
-    case "price_desc":
-      return query.order("price_value", { ascending: false, nullsFirst: false });
-    case "size_asc":
-      return query.order("size_sqft", { ascending: true, nullsFirst: false });
-    case "size_desc":
-      return query.order("size_sqft", { ascending: false, nullsFirst: false });
     case "newest":
     default:
       return query.order("created_at", { ascending: false });
   }
+}
+
+/** Every listing that passes the filters, including the city, area, price and
+ *  size ones that are worked out from the listing's text. */
+async function findRefined(filters: PropertySearchFilters): Promise<Property[]> {
+  const supabase = await createClient();
+  const query = applySort(buildFilteredQuery(supabase.from("properties").select("*"), filters), filters.sort);
+  const { data, error } = await query.limit(1000);
+  if (error) {
+    console.error("propertyService search failed:", error);
+    throw new Error("Could not load properties.");
+  }
+  return refineProperties((data ?? []).map(mapRowToProperty), filters);
 }
 
 /** "Most Viewed"/"Most Inquired" sort (section 15) — real counts from
@@ -264,14 +267,19 @@ function applySort(query: any, sort: PropertySearchFilters["sort"]) {
  *  unbounded full-catalog fetch. */
 async function searchByPopularity(filters: PropertySearchFilters, page: number, pageSize: number): Promise<PropertySearchResult> {
   const supabase = await createClient();
-  const idQuery = buildFilteredQuery(supabase.from("properties").select("id"), filters).limit(500);
-  const { data: idRows, error: idError } = await idQuery;
-  if (idError) {
-    console.error("propertyService.search (popularity ids) failed:", idError);
-    throw new Error("Could not load properties.");
+  let ids: string[];
+  if (needsRefine(filters)) {
+    ids = (await findRefined(filters)).map((p) => p.id);
+  } else {
+    const idQuery = buildFilteredQuery(supabase.from("properties").select("id"), filters).limit(500);
+    const { data: idRows, error: idError } = await idQuery;
+    if (idError) {
+      console.error("propertyService.search (popularity ids) failed:", idError);
+      throw new Error("Could not load properties.");
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ids = (idRows ?? []).map((r: any) => r.id as string);
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ids = (idRows ?? []).map((r: any) => r.id as string);
   if (ids.length === 0) {
     return { properties: [], total: 0, page, pageSize, totalPages: 1 };
   }
@@ -326,16 +334,22 @@ export const propertyService = {
   },
 
   /** Advanced Property Search (STEP 16) — the ONLY method behind
-   *  /properties' filtering/search/sort/pagination. Every filter is
-   *  applied server-side via the Supabase query builder (ilike/eq/gte/
-   *  lte/contains), never fetch-all-then-filter-in-JS. Only publicly
-   *  visible listings (never "Inactive") are ever returned here. */
+   *  /properties' filtering/search/sort/pagination. Filters run in the
+   *  database, except city, area, price and size (see searchRefine), which are
+   *  applied on the server afterwards. Only publicly visible listings (never
+   *  "Inactive") are ever returned here. */
   async search(filters: PropertySearchFilters): Promise<PropertySearchResult> {
     const page = Math.max(1, filters.page ?? 1);
     const pageSize = Math.min(48, Math.max(1, filters.pageSize ?? DEFAULT_PAGE_SIZE));
 
     if (filters.sort === "most_viewed" || filters.sort === "most_inquired") {
       return searchByPopularity(filters, page, pageSize);
+    }
+
+    if (needsRefine(filters)) {
+      const all = await findRefined(filters);
+      const start = (page - 1) * pageSize;
+      return { properties: all.slice(start, start + pageSize), total: all.length, page, pageSize, totalPages: Math.max(1, Math.ceil(all.length / pageSize)) };
     }
 
     const supabase = await createClient();
@@ -362,6 +376,10 @@ export const propertyService = {
    *  `search`, just capped higher and unpaginated — the map wants every
    *  matching marker in view, not one page of results. */
   async searchForMap(filters: PropertySearchFilters, limit = 500): Promise<Property[]> {
+    if (needsRefine(filters)) {
+      const all = await findRefined(filters).catch(() => [] as Property[]);
+      return all.filter((p) => p.latitude != null && p.longitude != null).slice(0, limit);
+    }
     const supabase = await createClient();
     const query = buildFilteredQuery(supabase.from("properties").select("*"), filters)
       .not("latitude", "is", null)
@@ -395,13 +413,14 @@ export const propertyService = {
    *  never a hardcoded list of cities the business doesn't operate in. */
   async listDistinctCities(): Promise<string[]> {
     const supabase = await createClient();
-    const { data, error } = await supabase.from("properties").select("city").neq("status", "inactive");
+    const { data, error } = await supabase.from("properties").select("city, location, title").neq("status", "inactive");
     if (error) {
       console.error("propertyService.listDistinctCities failed:", error);
       return [];
     }
     const set = new Set<string>();
-    for (const row of data ?? []) if (row.city) set.add(row.city);
+    // One clean name per city: the field has "LAHORE", "Lahore, Pakistan" and the like.
+    for (const row of data ?? []) set.add(cityLabel(propertyCity({ city: row.city ?? "", location: row.location ?? "", title: row.title ?? "" })));
     return [...set].sort((a, b) => a.localeCompare(b));
   },
 
@@ -539,46 +558,24 @@ export const propertyService = {
     return (data ?? []).map(mapRowToProperty);
   },
 
-  /** Up to `limit` other active properties similar to `property` — same
-   *  type, location or purpose, and a comparable size. Never includes the
-   *  property itself. */
+  /** Up to `limit` available properties like this one: same purpose, same area
+   *  and a close price (see similarByAreaAndBudget). Empty when none fits. */
   async listRelated(property: Property, limit = 4): Promise<Property[]> {
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("properties")
       .select("*")
       .neq("id", property.id)
-      .neq("status", "inactive")
-      .or(
-        [
-          `property_type.eq.${TYPE_TO_DB[property.type]}`,
-          `location_area.eq.${property.locationArea}`,
-          `purpose.eq.${PURPOSE_TO_DB[property.purpose]}`,
-          `size_category.eq.${property.sizeCategory}`,
-        ].join(",")
-      )
-      .order("created_at", { ascending: false })
-      .limit(20);
+      .eq("status", "available")
+      .eq("purpose", PURPOSE_TO_DB[property.purpose])
+      .order("created_at", { ascending: false });
 
     if (error) {
       console.error("propertyService.listRelated failed:", error);
       return [];
     }
 
-    const candidates = (data ?? []).map(mapRowToProperty);
-
-    // Score by how many attributes match, most-similar first.
-    const scored = candidates.map((p) => {
-      let score = 0;
-      if (p.type === property.type) score += 3;
-      if (p.locationArea === property.locationArea) score += 2;
-      if (p.purpose === property.purpose) score += 2;
-      if (p.sizeCategory === property.sizeCategory) score += 1;
-      return { p, score };
-    });
-    scored.sort((a, b) => b.score - a.score);
-
-    return scored.slice(0, limit).map((s) => s.p);
+    return similarByAreaAndBudget(property, (data ?? []).map(mapRowToProperty), limit);
   },
 
   async stats() {

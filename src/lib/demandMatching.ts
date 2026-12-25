@@ -1,9 +1,14 @@
 import type { Property } from "./models/property";
 import type { MatchLevel, PropertyDemand } from "./models/demand";
 import { formatMarla, formatPrice, parsePriceText, parseSizeToMarla, SQFT_PER_MARLA } from "./pkUnits";
+import { sameArea, wantedAreaMatches } from "./areaMatching";
 
 // Matches a client's demand with a property (or the other way round). Pure
 // and deterministic - no database access - so it can be checked on its own.
+//
+// AREA and BUDGET decide what matches: a property in another area, or well over
+// the budget, is not shown at all. Type, size and bedrooms only change the order.
+// (Only when a demand names neither an area nor a budget do type and size filter.)
 //
 // Most properties were entered with the price and size only as text ("3 Crore
 // 65 Lac", "22 Marla"), so those are read with pkUnits instead of relying on
@@ -12,7 +17,7 @@ import { formatMarla, formatPrice, parsePriceText, parseSizeToMarla, SQFT_PER_MA
 
 export interface DemandMatch {
   property: Property;
-  /** 55-100. */
+  /** 0-100. */
   score: number;
   level: MatchLevel;
   /** What fits, in plain words. */
@@ -21,30 +26,31 @@ export interface DemandMatch {
   concerns: string[];
 }
 
-const POINTS = { base: 20, location: 25, budget: 30, size: 15, bedrooms: 10 };
+const POINTS = { area: 40, budget: 40, type: 10, size: 6, bedrooms: 4 };
 /** A property up to this much over the maximum budget still shows, flagged. */
 const OVER_BUDGET_TOLERANCE = 0.15;
-/** A property up to this much outside the wanted size still shows, flagged. */
+/** A "similar property" may be this much cheaper than the one being viewed. */
+const SIMILAR_UNDER = 0.3;
+/** A property up to this much outside the wanted size still counts half. */
 const SIZE_SLACK = 0.2;
 /** Beyond this the size is simply a different kind of property. */
 const SIZE_HARD_LIMIT = 0.35;
-const MIN_SCORE = 55;
-const LOCATION_MISS_CAP = 65;
-const SIZE_MISS_CAP = 84;
+/** The most a match can score when something besides area and budget differs. */
+const OTHER_MISS_CAP = 84;
+const NO_PRICE_CAP = 69;
 
 export function levelForScore(score: number): MatchLevel {
   return score >= 85 ? "Strong" : score >= 70 ? "Good" : "Partial";
-}
-
-function norm(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 /** The property's price in rupees: the numeric field when an admin filled it
  *  in, otherwise read from the price text. */
 export function propertyPriceValue(p: Property): number | null {
   if (p.priceValue && p.priceValue > 0) return p.priceValue;
-  return parsePriceText(p.price);
+  const parsed = parsePriceText(p.price);
+  // Rent budgets are monthly, so a yearly rent is compared per month.
+  if (parsed !== null && p.purpose === "For Rent" && /per\s*(year|annum)|yearly|annual/i.test(p.price)) return Math.round(parsed / 12);
+  return parsed;
 }
 
 /** The property's size in Marla. The size text comes first (it is what the
@@ -55,50 +61,36 @@ export function propertySizeMarla(p: Property): number | null {
   return p.sizeSqft && p.sizeSqft > 0 ? Math.round((p.sizeSqft / SQFT_PER_MARLA) * 100) / 100 : null;
 }
 
-function locationMatches(wanted: string, haystack: string): boolean {
-  const w = norm(wanted);
-  if (!w) return false;
-  if (` ${haystack} `.includes(` ${w} `)) return true;
-  const words = haystack.split(" ");
-  return w.split(" ").every((token) => token.length >= 2 && words.some((word) => word === token || word.startsWith(token)));
-}
-
 export function matchPropertyToDemand(demand: PropertyDemand, property: Property): DemandMatch | null {
   if (property.status !== "Available") return null;
 
   // (a girvi demand is not matched automatically: the properties are listed only for sale or rent)
   const purposeOk = demand.purpose !== "For Girvi" && (property.purpose === demand.purpose || (demand.purpose === "For Sale" && property.purpose === "Investment"));
   if (!purposeOk) return null;
-  if (demand.propertyTypes.length > 0 && !demand.propertyTypes.includes(property.type)) return null;
 
-  const reasons: string[] = [`${property.type}, ${property.purpose}`];
+  const reasons: string[] = [];
   const concerns: string[] = [];
-  let score = POINTS.base;
+  let score = 0;
   let cap = 100;
+  const hasArea = demand.locations.length > 0;
+  const hasBudget = demand.budgetMin != null || demand.budgetMax != null;
+  /** With no area and no budget to go by, type and size still have to fit. */
+  const strict = !hasArea && !hasBudget;
 
-  // Area
-  if (demand.locations.length > 0) {
-    // `locationArea` is "Lahore" by default on almost every property (even
-    // ones in other cities), so only a specific value like "Johar Town" counts.
-    const specificArea = property.locationArea === "Lahore" || property.locationArea === "Other Locations" ? "" : property.locationArea;
-    const haystack = norm([property.location, property.city, property.title, specificArea, property.mapsQuery ?? ""].join(" "));
-    const hit = demand.locations.find((loc) => locationMatches(loc, haystack));
-    if (hit) {
-      score += POINTS.location;
-      reasons.push(`Area matches (${hit})`);
-    } else {
-      concerns.push("Different area");
-      cap = LOCATION_MISS_CAP;
-    }
-  } else {
-    score += POINTS.location;
+  // 1. Area - must match when the client named one.
+  if (hasArea) {
+    const hit = demand.locations.find((loc) => wantedAreaMatches(loc, property));
+    if (!hit) return null;
+    reasons.push(`Area matches (${hit})`);
   }
+  score += POINTS.area;
 
-  // Budget
-  if (demand.budgetMin != null || demand.budgetMax != null) {
+  // 2. Budget - must be within reach when the client named one.
+  if (hasBudget) {
     const price = propertyPriceValue(property);
     if (price === null) {
       score += POINTS.budget * 0.5;
+      cap = NO_PRICE_CAP;
       concerns.push("Price not entered on the property");
     } else if (demand.budgetMax != null && price > demand.budgetMax) {
       const over = (price - demand.budgetMax) / demand.budgetMax;
@@ -116,7 +108,16 @@ export function matchPropertyToDemand(demand: PropertyDemand, property: Property
     score += POINTS.budget;
   }
 
-  // Size
+  // 3. The rest only orders the matches.
+  if (demand.propertyTypes.length === 0 || demand.propertyTypes.includes(property.type)) {
+    score += POINTS.type;
+    reasons.push(`${property.type}, ${property.purpose}`);
+  } else {
+    if (strict) return null;
+    cap = Math.min(cap, OTHER_MISS_CAP);
+    concerns.push(`Different type: ${property.type} (wanted ${demand.propertyTypes.join(" / ")})`);
+  }
+
   if (demand.sizeMinMarla != null || demand.sizeMaxMarla != null) {
     const marla = propertySizeMarla(property);
     if (marla === null) {
@@ -131,10 +132,10 @@ export function matchPropertyToDemand(demand: PropertyDemand, property: Property
       } else {
         const bound = marla < min ? min : max;
         const off = Math.abs(marla - bound) / bound;
-        if (off > SIZE_HARD_LIMIT) return null;
+        if (strict && off > SIZE_HARD_LIMIT) return null;
         if (off <= SIZE_SLACK) score += POINTS.size * 0.5;
         // Outside the wanted size is never a "Strong" match, however close.
-        cap = Math.min(cap, SIZE_MISS_CAP);
+        cap = Math.min(cap, OTHER_MISS_CAP);
         concerns.push(`${marla < min ? "Smaller" : "Larger"} than wanted (${formatMarla(marla)})`);
       }
     }
@@ -142,7 +143,6 @@ export function matchPropertyToDemand(demand: PropertyDemand, property: Property
     score += POINTS.size;
   }
 
-  // Bedrooms
   if (demand.minBedrooms != null) {
     if (property.bedrooms == null) {
       score += POINTS.bedrooms * 0.5;
@@ -158,8 +158,26 @@ export function matchPropertyToDemand(demand: PropertyDemand, property: Property
   }
 
   const final = Math.round(Math.min(score, cap));
-  if (final < MIN_SCORE) return null;
   return { property, score: final, level: levelForScore(final), reasons, concerns };
+}
+
+/** "Similar properties": same purpose, same area and a price close to the one
+ *  being viewed. Same type comes first, then the nearest price. */
+export function similarByAreaAndBudget(current: Property, candidates: Property[], limit: number): Property[] {
+  const price = propertyPriceValue(current);
+  const gap = (p: Property) => {
+    const other = propertyPriceValue(p);
+    return price === null || other === null ? 0 : Math.abs(other - price) / price;
+  };
+  return candidates
+    .filter((p) => p.id !== current.id && p.status === "Available" && p.purpose === current.purpose && sameArea(current, p))
+    .filter((p) => {
+      if (price === null) return true;
+      const other = propertyPriceValue(p);
+      return other !== null && other >= price * (1 - SIMILAR_UNDER) && other <= price * (1 + OVER_BUDGET_TOLERANCE);
+    })
+    .sort((a, b) => Number(b.type === current.type) - Number(a.type === current.type) || gap(a) - gap(b))
+    .slice(0, limit);
 }
 
 /** Every available property that fits this demand, best first. */
